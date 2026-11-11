@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Explicit `session_file` lanes append to one session without parent-mismatch forks and use a non-stealable writer lock.** Locks cover explicit lanes only; legacy record reopens and parent-mismatch forks follow pi's usual behavior and are not protected. Requests targeting the caller's or an ancestor's session are rejected. Session files with multiple hard links are refused; use a dedicated single-link file.
+
 ## [0.27.0] - 2026-12-13
 
 > **⚠️ Note — subagent sessions leave `/resume`.** New persisted subagent sessions are saved in a folder named after the session that spawned them, so `pi --continue`, `/resume` and `pi --session <id>` show only your own conversations. Set `sessionLayout` to `flat` (`/agents → Settings → Subagent session layout`) to keep the old layout.

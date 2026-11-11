@@ -190,6 +190,10 @@ describe("Agent tool — background resume wiring", () => {
 
     vi.mocked(writeInitialEntry).mockClear();
     vi.mocked(streamToOutputFile).mockClear();
+    vi.mocked(resumeAgent).mockImplementationOnce(async (_session, _prompt, options) => {
+      options.onStarted?.(2); // The runner's refreshed history can be shorter after compaction.
+      return { text: "resumed answer", aborted: false, steered: false };
+    });
 
     await tools.get("Agent").execute(
       "resume-call",
@@ -203,10 +207,9 @@ describe("Agent tool — background resume wiring", () => {
     expect(writeInitialEntry).not.toHaveBeenCalled();
     expect(ensureOutputFile).toHaveBeenCalled();
 
-    // Streaming is anchored past the turns the session already carries, so the
-    // prior conversation is not re-emitted behind the resumed run.
+    // Use the runner's history length, not the old session length (3).
     expect(streamToOutputFile).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(streamToOutputFile).mock.calls[0][4]).toBe(3);
+    expect(vi.mocked(streamToOutputFile).mock.calls[0][4]).toBe(2);
 
     await lifecycle.get("session_shutdown")?.({}, ctx);
   });

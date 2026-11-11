@@ -44,6 +44,8 @@ export interface AgentRecordEntryData {
    * `persist_session: false`), which leaves nothing to come back to.
    */
   sessionFile?: string;
+  /** Whether the original spawn explicitly selected a session_file lane. */
+  sessionFileExplicit?: boolean;
   /**
    * The agent's `.output` transcript, when it writes one. It sits in the OS
    * temp dir, so it can be gone while the session file is not.
@@ -88,6 +90,7 @@ export function agentRecordEntryData(record: AgentRecord): AgentRecordEntryData 
     startedAt: record.startedAt,
     completedAt: record.completedAt,
     sessionFile: record.sessionFile,
+    sessionFileExplicit: record.sessionFileExplicit,
     outputFile: record.outputFile,
     handle: record.handle,
     alias: record.alias,

@@ -2,7 +2,8 @@
  * agent-runner.ts — Core execution engine: creates sessions, runs agents, collects results.
  */
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
@@ -18,6 +19,7 @@ import {
   type ExtensionAPI,
   getAgentDir,
   type InlineExtension,
+  parseSessionEntries,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -32,6 +34,7 @@ import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
+import { acquireLane, resolveSessionFile } from "./session-file-lock.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
 import type { SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
@@ -534,6 +537,14 @@ export interface RunOptions {
    * under the type's *current* definition, not the one the original run used.
    */
   resumeSessionFile?: string;
+  /** Request cwd before worktree isolation; base for an explicit relative sessionFile. */
+  sessionFileCwd?: string;
+  /** Explicit path pinned by the caller, schedule, or agent frontmatter. */
+  sessionFile?: string;
+  /** Persisted explicitness; reopen must not infer this from current frontmatter. */
+  sessionFileExplicit?: boolean;
+  /** Ancestor session files reserved by AgentManager; not exposed to callers. */
+  reservedSessionFiles?: string[];
   /**
    * True when another agent spawned this one. Only top-level agents get a
    * handle, so only they can be reopened by name — which is the whole reason
@@ -887,14 +898,47 @@ function reopenSession(file: string, parentSessionFile: string | undefined, sess
   return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
 }
 
+// Session -> explicit lane file, so a live resume holds the lane lock.
+const sessionLockFiles = new WeakMap<AgentSession, string>();
+
 export async function runAgent(
   ctx: ExtensionContext,
   type: SubagentType,
   prompt: string,
   options: RunOptions,
 ): Promise<RunResult> {
-  const config = getConfig(type);
   const agentConfig = getAgentConfig(type);
+  const explicitPath = options.sessionFileExplicit === false
+    ? undefined
+    : options.sessionFile ?? (options.sessionFileExplicit === true ? options.resumeSessionFile : agentConfig?.sessionFile);
+  if (!explicitPath) return runAgentUnlocked(ctx, type, prompt, options, agentConfig);
+  const requestedCwd = options.sessionFileCwd ?? ctx.cwd;
+  const resolved = await resolveSessionFile(explicitPath, requestedCwd);
+  const callerFiles = [ctx.sessionManager?.getSessionFile?.(), ...(options.reservedSessionFiles ?? [])];
+  for (const callerFile of new Set(callerFiles.filter((file): file is string => file !== undefined))) {
+    const reserved = await resolveSessionFile(callerFile, requestedCwd);
+    // realpath cannot fold case or Unicode aliases for files not yet created; folding here only errs on the side of refusing a lane, without changing its lock key.
+    if (reserved.key === resolved.key || reserved.key.normalize("NFC").toLowerCase() === resolved.key.normalize("NFC").toLowerCase()) {
+      throw new Error(`session_file ${resolved.file} is the session file of the calling agent or one of its parents; use a dedicated lane file`);
+    }
+  }
+  const release = await acquireLane(resolved.file, requestedCwd);
+  try {
+    await mkdir(dirname(resolved.file), { recursive: true });
+    return await runAgentUnlocked(ctx, type, prompt, { ...options, sessionFile: resolved.file }, agentConfig);
+  } finally {
+    await release();
+  }
+}
+
+async function runAgentUnlocked(
+  ctx: ExtensionContext,
+  type: SubagentType,
+  prompt: string,
+  options: RunOptions,
+  agentConfig: ReturnType<typeof getAgentConfig>,
+): Promise<RunResult> {
+  const config = getConfig(type);
 
   // Resolve working directory: worktree override > parent cwd
   const effectiveCwd = options.cwd ?? ctx.cwd;
@@ -1352,23 +1396,26 @@ export async function runAgent(
     ?? (sessionLayout === "per-parent" && parentSessionFile && parentSessionId
       ? join(dirname(parentSessionFile), parentSessionId)
       : defaultSessionDir);
-  const sessionManager = options.resumeSessionFile
-    // Reopening an existing conversation: the file already carries its own
-    // header (cwd, parent) and history, so none of the create-time options
-    // apply. `sessionDir` still matters where the copy goes when another
-    // parent resumes it, and for a later /new or /branch off it.
-    ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir)
-    : persistSession
-      ? SessionManager.create(effectiveCwd, childSessionDir, {
-          // Optional metadata: `flat` children nest under their spawner in
-          // `/resume`, and a resume compares it to tell whose child it is
-          // (reopenSession). Until `rememberAgents` this ran solely for the rare
-          // `persist_session: true` agent; now it runs for every spawn, so a
-          // context without a session manager (a bare programmatic ctx) must
-          // still persist rather than take the whole spawn down.
-          parentSession: parentSessionFile,
-        })
-      : SessionManager.inMemory(effectiveCwd);
+  const explicitSessionFile = options.sessionFileExplicit === false
+    ? undefined
+    : options.sessionFile ?? (options.sessionFileExplicit === true ? options.resumeSessionFile : undefined);
+  const sessionManager = explicitSessionFile
+    ? SessionManager.open(explicitSessionFile, configuredSessionDir ?? defaultSessionDir, effectiveCwd)
+    : options.resumeSessionFile
+      // A legacy reopen keeps the file's header and history. `childSessionDir`
+      // is where another parent's copy goes, and for a later /new or /branch.
+      ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir)
+      : persistSession
+        ? SessionManager.create(effectiveCwd, childSessionDir, {
+            // Optional metadata: `flat` children nest under their spawner in
+            // `/resume`, and a resume compares it to tell whose child it is
+            // (reopenSession). Until `rememberAgents` this ran solely for the rare
+            // `persist_session: true` agent; now it runs for every spawn, so a
+            // context without a session manager (a bare programmatic ctx) must
+            // still persist rather than take the whole spawn down.
+            parentSession: parentSessionFile,
+          })
+        : SessionManager.inMemory(effectiveCwd);
 
   // Pi 0.80.8 replaced createAgentSession's modelRegistry option with
   // modelRuntime, but ExtensionContext still exposes only the registry facade.
@@ -1401,6 +1448,7 @@ export async function runAgent(
   }
 
   const { session, modelFallbackMessage } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+  if (explicitSessionFile) sessionLockFiles.set(session, explicitSessionFile);
   // Pi could not use the model the reopened conversation recorded and fell back
   // to its default. Warned the way pi warns at its own session start, and the
   // way an out-of-scope model is warned: to the user, not the model.
@@ -1520,6 +1568,13 @@ export async function runAgent(
   };
 }
 
+interface ResumeAgentOptions extends Pick<RunOptions, "maxTurns" | "onTurnEnd" | "onToolActivity" | "onAssistantUsage" | "onCompaction" | "signal"> {
+  type: SubagentType;
+  children?: ChildDrain;
+  /** Before the prompt, with the refreshed history length (for transcript streaming). */
+  onStarted?: (startLen: number) => void;
+}
+
 /**
  * Send a new prompt to an existing session (resume). A fresh run of the same
  * agent: the turn limit is resolved as `runAgent` resolves it — an explicit
@@ -1529,12 +1584,38 @@ export async function runAgent(
 export async function resumeAgent(
   session: AgentSession,
   prompt: string,
-  options: Pick<RunOptions, "maxTurns" | "onTurnEnd" | "onToolActivity" | "onAssistantUsage" | "onCompaction" | "signal"> & {
-    /** The agent's type, for its own `max_turns`. */
-    type: SubagentType;
-    /** Drain the children this resumed turn starts, as `runAgent` does. */
-    children?: ChildDrain;
-  },
+  options: ResumeAgentOptions,
+): Promise<{ text: string; failure?: string } & Pick<RunResult, "aborted" | "steered">> {
+  const file = sessionLockFiles.get(session);
+  if (!file) return resumeAgentUnlocked(session, prompt, options);
+  const release = await acquireLane(file, process.cwd());
+  try {
+    // Another writer may have advanced the file since this session released
+    // the lane. Reload only for an unseen tail; an unprompted lane may not
+    // have been written yet. Keep the live session's tools, model and queues.
+    if (existsSync(file)) {
+      const entries = parseSessionEntries(readFileSync(file, "utf8"));
+      const tail = entries.at(-1);
+      const manager = session.sessionManager;
+      if (tail && tail.type !== "session" && !manager.getEntry(tail.id)) {
+        const header = entries[0];
+        if (header?.type !== "session" || header.id !== session.sessionId) {
+          throw new Error(`Session file no longer belongs to this session: ${file}`);
+        }
+        manager.setSessionFile(file);
+        session.refreshContext();
+      }
+    }
+    return await resumeAgentUnlocked(session, prompt, options);
+  } finally {
+    await release();
+  }
+}
+
+async function resumeAgentUnlocked(
+  session: AgentSession,
+  prompt: string,
+  options: ResumeAgentOptions,
 ): Promise<{ text: string; failure?: string } & Pick<RunResult, "aborted" | "steered">> {
   // Boundary for the history fallback: the session already holds prior turns,
   // so only assistant text produced by THIS resume prompt counts as its output
@@ -1547,7 +1628,10 @@ export async function resumeAgent(
 
   try {
     // Already aborted: not prompted, as in `runAgent`.
-    if (options.signal?.aborted !== true) await session.prompt(prompt);
+    if (options.signal?.aborted !== true) {
+      try { options.onStarted?.(startLen); } catch { /* ignore caller wiring errors */ }
+      await session.prompt(prompt);
+    }
     await drainChildren(session, options.children, run, options.signal, startLen, startedAt);
   } finally {
     collector.unsubscribe();

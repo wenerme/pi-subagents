@@ -27,6 +27,7 @@ import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
+import { SessionFileBusyError } from "./session-file-lock.js";
 import type { AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, Pool, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
@@ -197,6 +198,10 @@ interface SpawnOptions {
    * the type's CURRENT config.
    */
   resumeSessionFile?: string;
+  /** Explicit persistent lane requested by caller or schedule. */
+  sessionFile?: string;
+  /** Snapshot of whether this run was explicitly pinned to a session file. */
+  sessionFileExplicit?: boolean;
   /**
    * Take an evicted agent's names back verbatim instead of allocating fresh
    * ones, so a resumed conversation keeps the handle the user just typed —
@@ -353,14 +358,11 @@ interface ResumeOptions {
   /** Called when the session successfully compacts. */
   onCompaction?: (info: CompactionInfo) => void;
   /**
-   * Background resume only: called synchronously when the run actually starts —
-   * immediately, or later from drainQueue. Callers wire per-run side effects
-   * (output-file streaming) here rather than at the call site, so a resume that
-   * is stopped while still queued never leaves a subscription behind: `abort()`
-   * drops a queued record without reaching `settle()`, which is what would have
-   * torn that subscription down.
+   * Background resume only: called before prompting, after any lane refresh.
+   * A stopped queued resume never reaches this point or leaves an output
+   * subscription behind.
    */
-  onStarted?: () => void;
+  onStarted?: (startLen: number) => void;
 }
 
 /** Best-effort ceiling on one child's shutdown handlers, so teardown can't strand a quit. */
@@ -435,6 +437,9 @@ export class AgentManager {
    * over.
    */
   private unsettled = new Set<Promise<unknown>>();
+
+  /** Saved explicit reopens that hit lock contention before getting a session. */
+  private busyReopens = new WeakSet<AgentRecord>();
 
   /**
    * Evicted agents that can still be reached by name, keyed by handle. Outlives
@@ -596,10 +601,12 @@ export class AgentManager {
       );
     }
 
-    // A reclaimed id must not be live: the record would replace the one in the
-    // map, orphaning its run beyond the reach of stop and `abortAll()`.
-    // Callers reopen only what they found evicted; this keeps that true.
-    if (options.reclaim?.id !== undefined && this.agents.has(options.reclaim.id)) {
+    // Recheck at the synchronous claim: another retry may already own the id.
+    if (options.reclaim?.id !== undefined && !this.canReopenSaved({
+      id: options.reclaim.id,
+      sessionFile: options.resumeSessionFile,
+      sessionFileExplicit: options.sessionFileExplicit,
+    })) {
       throw new Error(`Agent ${options.reclaim.id} is still in memory, so it cannot be reopened from its saved session.`);
     }
     const id = options.reclaim?.id ?? randomUUID().slice(0, 17);
@@ -645,6 +652,7 @@ export class AgentManager {
       invocation: options.invocation,
       depth: options.depth ?? 1,
       parentAgentId: options.parentAgentId,
+      parentSessionFile: ctx.sessionManager?.getSessionFile?.(),
       workflowId: options.workflowId,
       maxSubagentDepth: options.maxSubagentDepth,
       rootSessionId: options.rootSessionId,
@@ -654,6 +662,7 @@ export class AgentManager {
       // record and tombstone: without it, the next resume would be refused as
       // never saved.
       sessionFile: options.resumeSessionFile,
+      sessionFileExplicit: options.sessionFileExplicit ?? (options.sessionFile !== undefined || getAgentConfig(type)?.sessionFile !== undefined),
     };
     this.agents.set(id, record);
     // After the insert, so `takenHandles()` already counts this record's own
@@ -901,6 +910,17 @@ export class AgentManager {
     else this.armParentAbort(record, options.signal);
     const detach = () => this.detachParentAbort(record);
 
+    const reservedSessionFiles = new Set<string>();
+    let ancestorId = record.parentAgentId;
+    while (ancestorId !== undefined) {
+      const ancestor = this.agents.get(ancestorId);
+      if (!ancestor) break;
+      const ancestorFile = ancestor.session?.sessionManager?.getSessionFile?.() ?? ancestor.sessionFile;
+      if (ancestorFile) reservedSessionFiles.add(ancestorFile);
+      if (ancestor.parentSessionFile) reservedSessionFiles.add(ancestor.parentSessionFile);
+      ancestorId = ancestor.parentAgentId;
+    }
+
     const promise = runAgent(ctx, type, prompt, {
       pi,
       agentId: id,
@@ -912,6 +932,14 @@ export class AgentManager {
       structuredOutput: options.structuredOutput,
       disallowedTools: options.disallowedTools,
       resumeSessionFile: options.resumeSessionFile,
+      sessionFileCwd: customCwd ?? ctx.cwd,
+      sessionFile: options.sessionFileExplicit === false
+        ? undefined
+        : options.sessionFileExplicit === true && options.resumeSessionFile
+          ? options.resumeSessionFile
+          : options.sessionFile ?? getAgentConfig(type)?.sessionFile,
+      sessionFileExplicit: record.sessionFileExplicit,
+      reservedSessionFiles: [...reservedSessionFiles],
       nested: options.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,
       // Worktree wins for the working dir (the agent must run in the copy —
@@ -1045,6 +1073,11 @@ export class AgentManager {
         }
         record.error = err instanceof Error ? err.message : String(err);
         record.completedAt ??= Date.now();
+        if (record.status === "error" && !record.session && err instanceof SessionFileBusyError
+          && options.reclaim?.id === id && options.sessionFileExplicit === true
+          && options.resumeSessionFile !== undefined && isTopLevelAgent(record)) {
+          this.busyReopens.add(record);
+        }
 
         detach();
 
@@ -1145,7 +1178,7 @@ export class AgentManager {
     const pending: Promise<unknown>[] = [];
     const startup = this.startups.get(record.id);
     if (startup) pending.push(startup);
-    // A foreground resume's promise is not tracked in `unsettled`; its status is.
+    // A non-explicit foreground resume's promise is not tracked in `unsettled`.
     if (record.promise && (record.status === "running" || this.unsettled.has(record.promise))) {
       pending.push(record.promise);
     }
@@ -1315,6 +1348,13 @@ export class AgentManager {
     return true;
   }
 
+  /** Why a foreground resume of this explicit lane must wait, even after a stop. */
+  explicitForegroundResumeBlocker(record: AgentRecord): "running" | "queued" | "settling" | undefined {
+    if (record.sessionFileExplicit !== true) return undefined;
+    if (record.status === "running" || record.status === "queued") return record.status;
+    return this.isSettling(record.id) ? "settling" : undefined;
+  }
+
   /**
    * Resume an existing agent session with a new prompt.
    */
@@ -1381,6 +1421,8 @@ export class AgentManager {
       return record;
     }
 
+    if (this.explicitForegroundResumeBlocker(record)) return undefined;
+
     // Foreground resume: run inline and return the settled record. It runs in
     // the foreground whatever the earlier run did, so its saved record does not
     // read as a background agent's (a lost one would be reported). It holds no
@@ -1444,7 +1486,9 @@ export class AgentManager {
       this.abortOwnedChildren(id);
       return record.result ?? "";
     })();
-    record.promise = run;
+    // A stop changes the status before the explicit lane has finished unwinding.
+    if (record.sessionFileExplicit === true) this.trackRun(record, run);
+    else record.promise = run;
     await run;
 
     return record;
@@ -1522,10 +1566,6 @@ export class AgentManager {
       detachParentSignal = () => parentSignal.removeEventListener("abort", onParentAbort);
     }
 
-    // Per-run side effects (output streaming) — see ResumeOptions.onStarted.
-    // After the record is in its running shape, before the run is kicked off.
-    try { options.onStarted?.(); } catch { /* ignore caller wiring errors */ }
-
     const settle = () => {
       detachParentSignal?.();
       detachParentSignal = undefined;
@@ -1545,6 +1585,7 @@ export class AgentManager {
       type: record.type,
       children: { manager: this, parentAgentId: id },
       maxTurns: options.maxTurns ?? record.invocation?.maxTurns,
+      onStarted: options.onStarted,
       onTurnEnd: options.onTurnEnd,
       onToolActivity: (activity) => {
         if (activity.type === "end") record.toolUses++;
@@ -1606,6 +1647,15 @@ export class AgentManager {
     return this.agents.get(id);
   }
 
+  /** A saved explicit lane can also replace its own fully settled lock-busy reopen. */
+  canReopenSaved(saved: Pick<AgentRecordEntryData, "id" | "sessionFile" | "sessionFileExplicit">): boolean {
+    const record = this.agents.get(saved.id);
+    return !record || (
+      saved.sessionFileExplicit === true && saved.sessionFile === record.sessionFile
+      && record.status === "error" && !record.session && this.busyReopens.has(record) && !this.isSettling(saved.id)
+    );
+  }
+
   /** Handles already in use, so a fresh spawn can pick an unclaimed one. */
   private takenHandles(): Set<string> {
     const taken = new Set<string>();
@@ -1638,7 +1688,7 @@ export class AgentManager {
   private reclaimable(name: string | undefined, id: string | undefined): string | undefined {
     if (name === undefined) return undefined;
     for (const record of this.agents.values()) {
-      if (record.handle === name || record.alias === name) return undefined;
+      if (record.id !== id && (record.handle === name || record.alias === name)) return undefined;
     }
     if (id !== undefined) {
       for (const entry of this.tombstones.values()) {
@@ -1654,7 +1704,7 @@ export class AgentManager {
    * the most recently started (which is the one a resume should continue), then
    * falls back to an exact agent id so `@<agentId>` works too.
    */
-  resolveMention(name: string): MentionResolution | undefined {
+  resolveMention(name: string, retryBusyReopen = false): MentionResolution | undefined {
     const wanted = name.toLowerCase();
     let fallback: AgentRecord | undefined;
     for (const record of this.agents.values()) {
@@ -1665,17 +1715,18 @@ export class AgentManager {
       if (record.status === "running" || record.status === "queued") return { kind: "live", record };
       if (!fallback || record.startedAt > fallback.startedAt) fallback = record;
     }
-    if (fallback) return { kind: "live", record: fallback };
     const byId = this.agents.get(name);
-    if (byId?.parentAgentId === undefined && byId !== undefined) return { kind: "live", record: byId };
-    // Only once nothing live answers: a tombstone is a conversation to reopen,
-    // and reopening one while its record still exists would fork the session.
+    const live = fallback ?? (byId?.parentAgentId === undefined ? byId : undefined);
+    // Keep the live failure visible to result readers. A prompt can instead
+    // try its original tombstone; spawn still refuses while it is settling.
+    if (live && (!retryBusyReopen || !this.busyReopens.has(live))) return { kind: "live", record: live };
     for (const entry of this.tombstones.values()) {
+      if (live && (entry.id !== live.id || entry.sessionFileExplicit !== true || entry.sessionFile !== live.sessionFile)) continue;
       if (entry.handle.toLowerCase() === wanted || entry.alias?.toLowerCase() === wanted || entry.id === name) {
         return { kind: "tombstone", entry };
       }
     }
-    return undefined;
+    return live ? { kind: "live", record: live } : undefined;
   }
 
   /**
@@ -1758,6 +1809,7 @@ export class AgentManager {
       type: record.type,
       description: record.description,
       sessionFile: record.sessionFile,
+      sessionFileExplicit: record.sessionFileExplicit,
       completedAt: record.completedAt ?? Date.now(),
       worktreeLost: worktreeLost(record) || undefined,
     });
@@ -1791,6 +1843,7 @@ export class AgentManager {
         type: entry.type,
         description: entry.description,
         sessionFile: entry.sessionFile as string,
+        sessionFileExplicit: entry.sessionFileExplicit === true,
         completedAt: at,
         worktreeLost: entry.worktreeLost,
       });

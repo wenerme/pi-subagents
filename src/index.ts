@@ -713,6 +713,7 @@ export default function (pi: ExtensionAPI) {
     // conversation. Only the mention dispatcher may set it, and only from a
     // path this extension itself recorded — never from anything a caller sent.
     delete safeOptions.resumeSessionFile;
+    delete safeOptions.sessionFileExplicit;
     // Bypasses handle allocation, so a forged value would duplicate a live
     // agent's name and make `@handle` ambiguous. Same rule: dispatcher only.
     delete safeOptions.reclaim;
@@ -1109,8 +1110,8 @@ export default function (pi: ExtensionAPI) {
     // As typed first, so an agent actually called `agent-foo` wins over Claude
     // Code's `@agent-` + `foo` spelling rather than being shadowed by it.
     const alias = stripAgentPrefix(mention.handle);
-    const resolved = manager.resolveMention(mention.handle)
-      ?? (alias ? manager.resolveMention(alias) : undefined);
+    const resolved = manager.resolveMention(mention.handle, true)
+      ?? (alias ? manager.resolveMention(alias, true) : undefined);
 
     // Steering and resuming are direct in every mode, so headless they are not
     // available at all. Falling through here rather than dropping to the start
@@ -1181,17 +1182,14 @@ export default function (pi: ExtensionAPI) {
           // id, so the id the model holds still names this continuation.
           reclaim: { id: entry.id, handle: entry.handle, alias: entry.alias },
           resumeSessionFile: entry.sessionFile,
+          sessionFileExplicit: entry.sessionFileExplicit === true,
           isBackground: true,
         });
         // The agent may still be starting — wait, so a startup failure lands in
         // the catch below instead of being announced as a resume.
         await manager.awaitStartup(id);
-        // The tombstone deliberately stays. `resolveMention` prefers the live
-        // record holding these same names, so it cannot shadow the resume — and
-        // if this run dies before establishing its own session, the original
-        // transcript is still the right thing for the next mention to reopen.
-        // Once the resumed record is evicted it overwrites this entry in place,
-        // keyed by the same handle, so nothing accumulates.
+        // Keep the tombstone for a retry if an explicit lane lock blocks this
+        // reopen. Otherwise the live record wins until eviction updates it.
         ctx.ui.notify(`Resuming ${target}`, "info");
       } catch (err) {
         // The type is already settled above, so what is left is a spawn-time
@@ -1601,11 +1599,6 @@ export default function (pi: ExtensionAPI) {
       existing.outputFile = createOutputFilePath(ctx.cwd, id, ctx.sessionManager.getSessionId());
       ensureOutputFile(existing.outputFile);
     }
-    // Anchor streaming past the turns already on disk, captured BEFORE the
-    // run starts. The resumed prompt lands as an ordinary user message at
-    // this index, so it is written exactly once.
-    const transcriptAnchor = existing.session?.messages.length ?? 0;
-
     const { state: bgState, callbacks: bgCallbacks } = createActivityTracker(opts.maxTurns);
     // resumeAgent has no onSessionCreated — the session predates this run —
     // so seed it directly, or the widget shows no context % for the agent.
@@ -1621,11 +1614,9 @@ export default function (pi: ExtensionAPI) {
       onTurnEnd: bgCallbacks.onTurnEnd,
       onToolActivity: bgCallbacks.onToolActivity,
       onAssistantUsage: bgCallbacks.onAssistantUsage,
-      // Fires when the run actually starts — immediately, or on queue
-      // drain. Wiring it here (rather than after resume() returns) means a
-      // resume stopped while still queued never started streaming, so
-      // there is no subscription left behind for a later run to trip over.
-      onStarted: () => {
+      // Anchor after any lane refresh and before the resumed prompt, so the
+      // stream writes only this run, even when another writer compacted the lane.
+      onStarted: (transcriptAnchor) => {
         const rec = manager.getRecord(id);
         if (rec?.session && rec.outputFile) {
           rec.outputCleanup = streamToOutputFile(rec.session, rec.outputFile, id, ctx.cwd, transcriptAnchor);
@@ -1994,6 +1985,7 @@ Terse command-style prompts produce shallow, generic work.
           description: "Optional agent ID to resume from. Continues from previous context. Resumes detached like any other spawn; pass run_in_background: false to block and get the result inline. The resumed run gets a fresh max_turns budget. An agent can only be resumed once its current run has finished — use steer_subagent to reach one mid-run.",
         }),
       ),
+      session_file: Type.Optional(Type.String({ description: "Continue an explicit session file without forking it. Relative paths use the request working directory." })),
       isolated: Type.Optional(
         Type.Boolean({
           description: "If true, agent gets no extension/MCP tools — only built-in tools.",
@@ -2153,16 +2145,17 @@ Terse command-style prompts produce shallow, generic work.
       // agent type's current prompt and tools, on the model and thinking level
       // its own session recorded (#462) — see the model resolution below.
       // `schedule` is left to its own branch, which refuses the combination.
-      const saved = callParams.resume !== undefined && !callParams.schedule
-        && manager.getRecord(callParams.resume) === undefined
+      const savedEntry = callParams.resume !== undefined && !callParams.schedule
         ? findAgentRecordEntry(ctx, callParams.resume)
         : undefined;
-      let reopenOptions: { resumeSessionFile: string; reclaim: { id: string; handle?: string; alias?: string } } | undefined;
+      const saved = savedEntry && manager.canReopenSaved(savedEntry) ? savedEntry : undefined;
+      let reopenOptions: { resumeSessionFile: string; sessionFileExplicit: boolean; reclaim: { id: string; handle?: string; alias?: string } } | undefined;
       if (saved !== undefined) {
         const reopen = reopenTarget(saved.type, saved.sessionFile, saved.worktreeLost);
         if (!reopen.ok) return textResult(`Agent "${saved.id}" cannot be resumed — ${reopen.reason}.`);
         reopenOptions = {
           resumeSessionFile: reopen.sessionFile,
+          sessionFileExplicit: saved.sessionFileExplicit === true,
           reclaim: { id: saved.id, handle: saved.handle, alias: saved.alias },
         };
       }
@@ -2174,6 +2167,7 @@ Terse command-style prompts produce shallow, generic work.
         max_turns: callParams.max_turns,
         isolation: undefined,
         schedule: undefined,
+        session_file: undefined,
       };
 
       const rawType = params.subagent_type as SubagentType;
@@ -2372,6 +2366,7 @@ Terse command-style prompts produce shallow, generic work.
             thinking: thinking,
             max_turns: effectiveMaxTurns,
             isolated: isolated,
+            session_file: params.session_file as string | undefined,
             isolation: isolation,
           });
           const next = scheduler.getNextRun(job.id);
@@ -2391,6 +2386,17 @@ Terse command-style prompts produce shallow, generic work.
         if (!existing || !isTopLevelAgent(existing)) {
           return textResult(`Agent not found: "${params.resume}". It may have been cleaned up.`);
         }
+        // Refuse an overlapping resume before replacing the original run's UI.
+        // Background resumes keep their existing check for records with a session.
+        const busy = runInBackground
+          ? (existing.session && (existing.status === "running" || existing.status === "queued") ? existing.status : undefined)
+          : manager.explicitForegroundResumeBlocker(existing);
+        if (busy) {
+          return textResult(
+            `Agent "${params.resume}" is still ${busy} — it can only be resumed once its current run finishes.` +
+            (busy === "settling" ? "" : "\nUse steer_subagent to send it a message mid-run, or get_subagent_result to wait for it."),
+          );
+        }
         if (!existing.session) {
           return textResult(`Agent "${params.resume}" has no active session to resume.`);
         }
@@ -2399,23 +2405,9 @@ Terse command-style prompts produce shallow, generic work.
         const resumeMaxTurns = resumeTurnLimit(existing, params.max_turns);
 
         // Background resume: detached run that notifies on completion, mirroring
-        // a background spawn. Previously run_in_background was silently ignored
-        // on resume (this branch returned before the background branch below),
-        // so a resumed agent always blocked the main loop until it finished.
+        // a background spawn.
         if (runInBackground) {
           const id = existing.id;
-          // A detached resume hands control back while the record stays
-          // "running", so nothing stops the model from resuming the same agent
-          // again mid-run. manager.resume() refuses that (it would orphan the
-          // live run's abort controller); say why here, where the model can act
-          // on it, instead of letting it read as a generic failure.
-          if (existing.status === "running" || existing.status === "queued") {
-            return textResult(
-              `Agent "${params.resume}" is still ${existing.status} — it can only be resumed once its current run finishes.\n` +
-              `Use steer_subagent to send it a message mid-run, or get_subagent_result to wait for it.`,
-            );
-          }
-
           const record = await startBackgroundResume(ctx, existing, params.prompt, {
             outputTranscript,
             maxTurns: resumeMaxTurns,
@@ -2530,6 +2522,7 @@ Terse command-style prompts produce shallow, generic work.
           invocation: agentInvocation,
           rootSessionId: ctx.sessionManager.getSessionId(),
           ...reopenOptions,
+          sessionFile: params.session_file as string | undefined,
           ...bgCallbacks,
         });
 
@@ -2677,6 +2670,7 @@ Terse command-style prompts produce shallow, generic work.
           signal,
           rootSessionId: ctx.sessionManager.getSessionId(),
           ...reopenOptions,
+          sessionFile: params.session_file as string | undefined,
           // Deliberately does NOT set fgId: that drives agentActivity, the
           // widget and the `finally` cleanup below, none of which should see an
           // agent that has no session and may never get one.

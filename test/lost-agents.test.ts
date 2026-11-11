@@ -22,7 +22,7 @@ vi.mock("../src/agent-runner.js", async () => {
 });
 
 import { AgentManager } from "../src/agent-manager.js";
-import { AGENT_RECORD_ENTRY_TYPE, findLostAgentEntries } from "../src/agent-record-entry.js";
+import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, findLostAgentEntries } from "../src/agent-record-entry.js";
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import { ctx, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
@@ -253,6 +253,29 @@ describe("a background agent the previous session lost", () => {
     expect(options.resumeSessionFile).toBe(sessionFile);
     expect(options.agentId).toBe(id);
     expect(textOf(res)).toContain("PICKED UP WHERE IT STOPPED");
+  });
+
+  it.each([true, false, undefined])("restores session_file explicitness %s when @handle reopens a saved record", async (sessionFileExplicit) => {
+    const branch = [{
+      type: "custom",
+      customType: AGENT_RECORD_ENTRY_TYPE,
+      data: {
+        id: "saved-agent", type: "Explore", description: "Audit the parser", handle: "explore",
+        status: "running", startedAt: 0, background: true, sessionFile, sessionFileExplicit,
+      } satisfies AgentRecordEntryData,
+    }];
+    const second = boot(branch);
+    await second.start();
+    settleWith("CONTINUED", sessionFile);
+
+    await second.lifecycle.get("input")?.({ type: "input", text: "@explore continue", source: "interactive" }, second.context);
+
+    expect(vi.mocked(runAgent).mock.lastCall?.[3]).toMatchObject({
+      agentId: "saved-agent",
+      resumeSessionFile: sessionFile,
+      sessionFile: sessionFileExplicit === true ? sessionFile : undefined,
+      sessionFileExplicit: sessionFileExplicit === true,
+    });
   });
 
   it("reads as stopped by the session ending in get_subagent_result, not as running", async () => {

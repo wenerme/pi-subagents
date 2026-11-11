@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agent-manager.js";
 import { registerAgents } from "../src/agent-types.js";
+import { SessionFileBusyError } from "../src/session-file-lock.js";
 import type { AgentRecord } from "../src/types.js";
 
 vi.mock("../src/agent-runner.js", () => ({
@@ -117,6 +118,41 @@ describe("AgentManager — Bug 1 race condition (resultConsumed vs onComplete)",
     // resultConsumed is set by spawnAndWait so onComplete skips notifications
     expect(completedRecord!.resultConsumed).toBe(true);
     expect(record).toBe(completedRecord);
+  });
+  it("passes ancestor session files to the runner for lane collision checks", async () => {
+    manager = new AgentManager();
+    resolvedRun();
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", {
+      description: "parent", isBackground: true,
+    });
+    manager.getRecord(parentId)!.sessionFile = "/tmp/ancestor-session.jsonl";
+    const childId = manager.spawn(mockPi, mockCtx, "general-purpose", "child", {
+      description: "child", parentAgentId: parentId,
+    });
+    await manager.getRecord(childId)!.promise;
+    const childOptions = vi.mocked(runAgent).mock.calls.find(call => call[3].agentId === childId)?.[3];
+    expect(childOptions?.reservedSessionFiles).toContain("/tmp/ancestor-session.jsonl");
+  });
+
+  it("does not fall back to a global lane when explicit false is supplied", async () => {
+    manager = new AgentManager();
+    registerAgents(new Map([[
+      "general-purpose",
+      { name: "general-purpose", description: "global", builtinToolNames: [], extensions: false,
+        skills: false, systemPrompt: "global", promptMode: "replace", sessionFile: "/global/lane.jsonl" } as any,
+    ]]));
+    resolvedRun();
+    try {
+      await manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "test", {
+        description: "nested local agent", sessionFileExplicit: false,
+      });
+      expect(vi.mocked(runAgent).mock.calls.at(-1)?.[3]).toMatchObject({
+        sessionFile: undefined,
+        sessionFileExplicit: false,
+      });
+    } finally {
+      registerAgents(new Map());
+    }
   });
 });
 
@@ -1828,6 +1864,48 @@ describe("AgentManager — runAgent rejection leaves the record visible with err
   });
 });
 
+describe("AgentManager — saved explicit lane reclaim", () => {
+  const saved = {
+    description: "reopen", reclaim: { id: "saved-id", handle: "explore-2" },
+    resumeSessionFile: "/sessions/lane.jsonl", sessionFileExplicit: true,
+  };
+  let manager: AgentManager;
+  afterEach(() => manager?.dispose());
+
+  it("rechecks reclaim while a lock-busy record is settling and after a retry has claimed the id", async () => {
+    let reclaimError: unknown;
+    const retry = () => manager.spawn(mockPi, mockCtx, "Explore", "retry", saved);
+    manager = new AgentManager(record => {
+      if (record.status !== "error") return;
+      try { retry(); } catch (err) { reclaimError = err; }
+    });
+    vi.mocked(runAgent).mockRejectedValueOnce(new SessionFileBusyError("busy"));
+    const { id, record } = await manager.spawnAndWait(mockPi, mockCtx, "Explore", "initial reopen", saved);
+    expect(reclaimError).toEqual(expect.objectContaining({ message: expect.stringContaining("still in memory") }));
+    expect(manager.getRecord(id)).toBe(record);
+
+    resolvedRun();
+    expect(retry()).toBe(id);
+    const active = manager.getRecord(id);
+    expect(active).toMatchObject({ status: "running", handle: "explore-2" });
+    expect(retry).toThrow(/still in memory/);
+    expect(manager.getRecord(id)).toBe(active);
+    await active?.promise;
+  });
+
+  it.each([
+    { explicit: false, error: new SessionFileBusyError("Session file is already in use") },
+    { explicit: true, error: new Error("Session file is already in use") },
+  ])("does not reclaim after a legacy or non-busy failure ($explicit)", async ({ explicit, error }) => {
+    manager = new AgentManager();
+    const options = { ...saved, sessionFileExplicit: explicit };
+    vi.mocked(runAgent).mockRejectedValueOnce(error);
+    const { id, record } = await manager.spawnAndWait(mockPi, mockCtx, "Explore", "initial reopen", options);
+    expect(() => manager.spawn(mockPi, mockCtx, "Explore", "retry", options)).toThrow(/still in memory/);
+    expect(manager.getRecord(id)).toBe(record);
+  });
+});
+
 // #144 — a run that RESOLVES with a failed final turn (pi never rejects on
 // retry exhaustion) must map to status "error", not "completed".
 describe("AgentManager — resolved runs with a failed final turn map to error (#144)", () => {
@@ -2670,7 +2748,10 @@ describe("AgentManager — background resume", () => {
       isBackground: true,
     });
 
-    vi.mocked(resumeAgent).mockImplementation(() => new Promise(() => {}));
+    vi.mocked(resumeAgent).mockImplementation((_session, _prompt, options) => {
+      options.onStarted?.(0);
+      return new Promise(() => {});
+    });
     const onStarted = vi.fn();
     const record = await manager.resume(id, "later", undefined, { isBackground: true, onStarted });
 
@@ -2695,7 +2776,10 @@ describe("AgentManager — background resume", () => {
       isBackground: true,
     });
 
-    vi.mocked(resumeAgent).mockImplementation(() => new Promise(() => {}));
+    vi.mocked(resumeAgent).mockImplementation((_session, _prompt, options) => {
+      options.onStarted?.(0);
+      return new Promise(() => {});
+    });
     const onStarted = vi.fn();
     await manager.resume(id, "later", undefined, { isBackground: true, onStarted });
 
